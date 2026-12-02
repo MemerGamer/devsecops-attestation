@@ -93,4 +93,6 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_SIGNER_ID: ${{ inputs.signer-id }}
         INPUT_LOG_ENTRY: ${{ inputs.log-entry }}
-      run: bash "${GITHUB_ACTION_PATH}/normalize-sign.sh"
+      run: |
+        unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+        bash "${GITHUB_ACTION_PATH}/normalize-sign.sh"

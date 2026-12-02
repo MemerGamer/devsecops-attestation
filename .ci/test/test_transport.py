@@ -311,7 +311,8 @@ class ForgejoWorkflowInvariantTests(unittest.TestCase):
                 self.assertNotIn("environment", job)
                 self.assertEqual(job["runs-on"], "ubuntu-latest")
 
-    def test_least_privilege_and_explicit_pinned_sources(self):
+    def test_static_permissions_shape_and_explicit_pinned_sources(self):
+        """Check static YAML declarations. This proves no effective token scope."""
         self.assertEqual(self.workflow["permissions"], {})
         for name, job in self.workflow["jobs"].items():
             with self.subTest(job=name):
@@ -335,6 +336,21 @@ class ForgejoWorkflowInvariantTests(unittest.TestCase):
                 with self.subTest(line=line.strip()):
                     self.assertIn("--proto '=https' --tlsv1.2", line)
 
+    def test_shell_steps_unset_repository_tokens_before_running_tools(self):
+        scrub = "unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN"
+        root = self.path.parents[2]
+        for name, job in self.workflow["jobs"].items():
+            for step in job["steps"]:
+                with self.subTest(job=name, step=step.get("name", step.get("uses"))):
+                    if "run" in step:
+                        self.assertEqual(step["run"].splitlines()[0], scrub)
+                    elif step["uses"].startswith("./actions/"):
+                        action = yaml.safe_load((root / step["uses"] / "action.yml").read_text())
+                        for action_step in action["runs"]["steps"]:
+                            self.assertEqual(action_step["run"].splitlines()[0], scrub)
+                    elif "/upload-artifact@" in step["uses"]:
+                        self.assertFalse({"ACTIONS_RUNTIME_TOKEN", "ACTIONS_RUNTIME_URL"} & step.get("env", {}).keys())
+
     def test_upload_artifact_pinned_everywhere(self):
         uses = [step.get("uses", "") for job in self.workflow["jobs"].values() for step in job.get("steps", [])]
         uploads = [u for u in uses if "upload-artifact" in u]
@@ -343,9 +359,14 @@ class ForgejoWorkflowInvariantTests(unittest.TestCase):
             with self.subTest(uses=u):
                 self.assertEqual(u, self.UPLOAD)
 
-    def test_key_set_is_test(self):
+    def test_test_key_check_receives_only_presence_flags(self):
         step = next(step for step in self.workflow["jobs"]["sign"]["steps"] if step.get("id") == "keys")
-        self.assertEqual(step["env"]["KEY_SET"], "test")
+        expected = {"KEY_SET": "test"}
+        for kind in ("SAST", "SCA", "CONFIG", "SECRET_SCANNING"):
+            for suffix in ("SIGNING_KEY", "PUBLIC_KEY"):
+                name = f"{kind}_{suffix}"
+                expected[name] = "${{ secrets.TEST_" + name + " != '' && 'present' || '' }}"
+        self.assertEqual(step["env"], expected)
 
 
 if __name__ == "__main__":

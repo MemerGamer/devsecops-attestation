@@ -11,15 +11,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
-# No default token scopes; each job requests only what it uses.
+# Permissions declarations express GitHub compatibility intent. Forgejo 15
+# ignores job-level permissions and issues a write-capable token for ordinary runs.
 # Every remote `uses:` names its source explicitly, so resolution does not
 # depend on the server's DEFAULT_ACTIONS_URL, and is pinned to the commit of
 # its tag (checked with git ls-remote on 2026-11-25): actions/checkout v7.0.1
 # and actions/setup-go v7.0.0 have the same commit on data.forgejo.org and
 # github.com; codecov-action and attest-build-provenance have no
 # data.forgejo.org mirror and run only on github.com.
-# Checkouts set persist-credentials: false: no later step runs git against
-# the remote, so no job token is left in .git/config.
+# Checkout still receives the automatic token by default.
+# persist-credentials: false disables persistence for later steps.
+# Shell steps unset repository token aliases before launching tools. Artifact
+# actions run separately with their artifact-service runtime credential.
 permissions: {}
 
 env:
@@ -38,8 +41,6 @@ env:
 jobs:
   # Run the full unit test suite before any security or signing steps.
   test:
-    # contents: read for the checkout. Codecov authenticates with its own
-    # token, not the job token.
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -60,6 +61,7 @@ jobs:
       # on GitHub's hosted runner.
       - name: Run unit tests with coverage (unprivileged user)
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           id ci >/dev/null 2>&1 || useradd -m ci
           chown -R ci: "$GITHUB_WORKSPACE"
@@ -68,6 +70,7 @@ jobs:
 
       - name: Run unit tests with race detector (unprivileged user)
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           runuser -u ci -- env PATH="$(dirname "$(command -v go)"):/usr/local/bin:/usr/bin:/bin" HOME=/home/ci \
             go test -race ./...
@@ -104,8 +107,6 @@ jobs:
       part3: ${{ steps.report.outputs.part3 }}
       sha256: ${{ steps.report.outputs.sha256_0 }}
       manifest: ${{ steps.report.outputs.manifest }}
-    # contents: read for the checkout. The report leaves as job outputs
-    # and an artifact; no write scope is used.
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -117,6 +118,7 @@ jobs:
 
       - name: Run SAST (semgrep)
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           # Forgejo port: PEP 668 and Debian-owned packages in the 24.04 job
           # image; the tool goes into its own virtual environment.
@@ -143,6 +145,7 @@ jobs:
       - name: Encode report for isolated signing
         id: report
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           mkdir "${{ runner.temp }}/f1-report"
           cp -P -- semgrep-raw.json "${{ runner.temp }}/f1-report/"
           python3 .ci/transport.py encode "${{ runner.temp }}/f1-report" semgrep-raw.json
@@ -162,8 +165,6 @@ jobs:
       part3: ${{ steps.report.outputs.part3 }}
       sha256: ${{ steps.report.outputs.sha256_0 }}
       manifest: ${{ steps.report.outputs.manifest }}
-    # contents: read for the checkout. The report leaves as job outputs
-    # and an artifact; no write scope is used.
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -175,6 +176,7 @@ jobs:
 
       - name: Install trivy (pinned release, checksum-verified)
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           asset="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           checksums="trivy_${TRIVY_VERSION}_checksums.txt"
@@ -187,6 +189,7 @@ jobs:
 
       - name: Run SCA (trivy)
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           rm -f trivy-raw.json
           # --exit-code 0 makes trivy always exit 0 for a completed scan,
@@ -199,6 +202,7 @@ jobs:
       - name: Encode report for isolated signing
         id: report
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           mkdir "${{ runner.temp }}/f1-report"
           cp -P -- trivy-raw.json "${{ runner.temp }}/f1-report/"
           python3 .ci/transport.py encode "${{ runner.temp }}/f1-report" trivy-raw.json
@@ -218,8 +222,6 @@ jobs:
       part3: ${{ steps.report.outputs.part3 }}
       sha256: ${{ steps.report.outputs.sha256_0 }}
       manifest: ${{ steps.report.outputs.manifest }}
-    # contents: read for the checkout. The report leaves as job outputs
-    # and an artifact; no write scope is used.
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -231,6 +233,7 @@ jobs:
 
       - name: Run config check (checkov)
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           # Forgejo port: PEP 668 and Debian-owned packages in the 24.04 job
           # image; the tool goes into its own virtual environment.
@@ -251,6 +254,7 @@ jobs:
       - name: Encode report for isolated signing
         id: report
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           mkdir "${{ runner.temp }}/f1-report"
           cp -P -- checkov-raw.json "${{ runner.temp }}/f1-report/"
           python3 .ci/transport.py encode "${{ runner.temp }}/f1-report" checkov-raw.json
@@ -270,8 +274,6 @@ jobs:
       part3: ${{ steps.report.outputs.part3 }}
       sha256: ${{ steps.report.outputs.sha256_0 }}
       manifest: ${{ steps.report.outputs.manifest }}
-    # contents: read for the checkout. The report leaves as job outputs
-    # and an artifact; no write scope is used.
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -283,6 +285,7 @@ jobs:
 
       - name: Install gitleaks (pinned release, checksum-verified)
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           checksums="gitleaks_${GITLEAKS_VERSION}_checksums.txt"
@@ -295,6 +298,7 @@ jobs:
 
       - name: Run secret scan (gitleaks)
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           rm -f gitleaks-raw.json
           # --exit-code 0 makes gitleaks always exit 0, leaks found or not
@@ -309,6 +313,7 @@ jobs:
       - name: Encode report for isolated signing
         id: report
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           mkdir "${{ runner.temp }}/f1-report"
           cp -P -- gitleaks-raw.json "${{ runner.temp }}/f1-report/"
           python3 .ci/transport.py encode "${{ runner.temp }}/f1-report" gitleaks-raw.json
@@ -327,12 +332,13 @@ jobs:
     runs-on: ubuntu-latest
     # Forgejo port: no environment routing (Forgejo ignores it). Every event
     # uses the TEST key set; fork PRs and bots never reach this job.
+    # Trust boundary: anyone who can push a branch or dispatch is a trusted
+    # TEST signer. Adding a collaborator, team or admin requires server-side
+    # main-only key-bearing signing and synthetic keys for PRs (see SECURITY.md).
     if: >-
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
       github.actor != 'dependabot[bot]' && github.actor != 'renovate[bot]'
-    # Kept as is. The source fetch below sends no job token (empty
-    # credential.helper), so this job does not use contents: read today.
     permissions:
       contents: read
     outputs:
@@ -347,6 +353,7 @@ jobs:
       - name: Fetch exact source without persisted credentials
         id: source
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           set -euo pipefail
           git init .
           git -c credential.helper= fetch --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
@@ -357,23 +364,28 @@ jobs:
         id: keys
         env:
           KEY_SET: test
-          SAST_SIGNING_KEY: ${{ secrets.TEST_SAST_SIGNING_KEY }}
-          SCA_SIGNING_KEY: ${{ secrets.TEST_SCA_SIGNING_KEY }}
-          CONFIG_SIGNING_KEY: ${{ secrets.TEST_CONFIG_SIGNING_KEY }}
-          SECRET_SCANNING_SIGNING_KEY: ${{ secrets.TEST_SECRET_SCANNING_SIGNING_KEY }}
-          SAST_PUBLIC_KEY: ${{ secrets.TEST_SAST_PUBLIC_KEY }}
-          SCA_PUBLIC_KEY: ${{ secrets.TEST_SCA_PUBLIC_KEY }}
-          CONFIG_PUBLIC_KEY: ${{ secrets.TEST_CONFIG_PUBLIC_KEY }}
-          SECRET_SCANNING_PUBLIC_KEY: ${{ secrets.TEST_SECRET_SCANNING_PUBLIC_KEY }}
-        run: bash .ci/check-keys.sh
+          SAST_SIGNING_KEY: ${{ secrets.TEST_SAST_SIGNING_KEY != '' && 'present' || '' }}
+          SCA_SIGNING_KEY: ${{ secrets.TEST_SCA_SIGNING_KEY != '' && 'present' || '' }}
+          CONFIG_SIGNING_KEY: ${{ secrets.TEST_CONFIG_SIGNING_KEY != '' && 'present' || '' }}
+          SECRET_SCANNING_SIGNING_KEY: ${{ secrets.TEST_SECRET_SCANNING_SIGNING_KEY != '' && 'present' || '' }}
+          SAST_PUBLIC_KEY: ${{ secrets.TEST_SAST_PUBLIC_KEY != '' && 'present' || '' }}
+          SCA_PUBLIC_KEY: ${{ secrets.TEST_SCA_PUBLIC_KEY != '' && 'present' || '' }}
+          CONFIG_PUBLIC_KEY: ${{ secrets.TEST_CONFIG_PUBLIC_KEY != '' && 'present' || '' }}
+          SECRET_SCANNING_PUBLIC_KEY: ${{ secrets.TEST_SECRET_SCANNING_PUBLIC_KEY != '' && 'present' || '' }}
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          bash .ci/check-keys.sh
 
       - name: Install pinned Go in a fresh directory
         id: toolchain
-        run: bash .ci/install-go.sh
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          bash .ci/install-go.sh
 
       - name: Download and verify modules before building
         id: modules
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           go mod download
           go mod verify
 
@@ -384,7 +396,9 @@ jobs:
 
       - name: Prepare raw report parent directory
         id: raw_directory
-        run: mkdir "${{ runner.temp }}/raw"
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          mkdir "${{ runner.temp }}/raw"
 
       - name: Decode and verify sast report
         id: decode_sast
@@ -394,7 +408,9 @@ jobs:
           PART2: ${{ needs.sast.outputs.part2 }}
           PART3: ${{ needs.sast.outputs.part3 }}
           MANIFEST: ${{ needs.sast.outputs.manifest }}
-        run: python3 .ci/transport.py decode "${{ runner.temp }}/raw/sast" semgrep-raw.json
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          python3 .ci/transport.py decode "${{ runner.temp }}/raw/sast" semgrep-raw.json
 
       - name: Decode and verify sca report
         id: decode_sca
@@ -404,7 +420,9 @@ jobs:
           PART2: ${{ needs.sca.outputs.part2 }}
           PART3: ${{ needs.sca.outputs.part3 }}
           MANIFEST: ${{ needs.sca.outputs.manifest }}
-        run: python3 .ci/transport.py decode "${{ runner.temp }}/raw/sca" trivy-raw.json
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          python3 .ci/transport.py decode "${{ runner.temp }}/raw/sca" trivy-raw.json
 
       - name: Decode and verify config report
         id: decode_config
@@ -414,7 +432,9 @@ jobs:
           PART2: ${{ needs.config.outputs.part2 }}
           PART3: ${{ needs.config.outputs.part3 }}
           MANIFEST: ${{ needs.config.outputs.manifest }}
-        run: python3 .ci/transport.py decode "${{ runner.temp }}/raw/config" checkov-raw.json
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          python3 .ci/transport.py decode "${{ runner.temp }}/raw/config" checkov-raw.json
 
       - name: Decode and verify secret report
         id: decode_secret
@@ -424,7 +444,9 @@ jobs:
           PART2: ${{ needs.secret.outputs.part2 }}
           PART3: ${{ needs.secret.outputs.part3 }}
           MANIFEST: ${{ needs.secret.outputs.manifest }}
-        run: python3 .ci/transport.py decode "${{ runner.temp }}/raw/secret" gitleaks-raw.json
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          python3 .ci/transport.py decode "${{ runner.temp }}/raw/secret" gitleaks-raw.json
 
       # fail-on is passed explicitly here (matching the CLI/action default
       # of "high") so the effective threshold is legible directly in this
@@ -497,6 +519,7 @@ jobs:
         env:
           STEP_OUTCOMES: ${{ toJSON(steps) }}
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           python3 - <<'PY_STATUS'
           import hashlib, json, os
           steps = json.loads(os.environ["STEP_OUTCOMES"])
@@ -533,15 +556,13 @@ jobs:
             fi
           fi
 
-  # This fresh runner references no private keys. Failed gate decisions are
-  # uploaded for diagnosis, but only a successful sign job builds a release.
+  # Failed gate decisions can upload diagnostics. Binaries require a successful
+  # sign job and decoded allow decision. Both uploads are run artifacts. Forgejo
+  # release publication is separate. GitHub provenance uses its own scopes.
   publish:
     needs: [sign]
     if: ${{ always() && needs.sign.result != 'skipped' && needs.sign.result != 'cancelled' }}
     runs-on: ubuntu-latest
-    # contents: read for the checkout. id-token: write and
-    # attestations: write serve only the github.com-only provenance step
-    # below; kept unchanged with the attestation logic.
     permissions:
       contents: read
       id-token: write
@@ -567,7 +588,9 @@ jobs:
           SIGN_STATUS: ${{ needs.sign.outputs.status }}
           STATUS_SHA256: ${{ needs.sign.outputs.status_sha256 }}
           SIGN_RESULT: ${{ needs.sign.result }}
-        run: python3 .ci/publish-diagnostics.py "${{ runner.temp }}/signed"
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          python3 .ci/publish-diagnostics.py "${{ runner.temp }}/signed"
 
       - uses: https://data.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5 (Forgejo fork; upstream v4+ is not supported on Forgejo)
         if: always()
@@ -580,6 +603,7 @@ jobs:
       - name: Require an allow decision before release build
         if: needs.sign.result == 'success'
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           jq -e '.allow == true' "${{ runner.temp }}/signed/gate-decision.json" >/dev/null || {
             echo 'decoded gate decision does not allow release; refusing to build' >&2
             exit 1
@@ -588,6 +612,7 @@ jobs:
       - name: Build release binaries
         if: needs.sign.result == 'success'
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           mkdir -p release
           go build -o ./release/keygen ./cmd/keygen
           go build -o ./release/attest ./cmd/sign
@@ -597,6 +622,7 @@ jobs:
       - name: Package release artifacts
         if: needs.sign.result == 'success'
         run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
           cp "${{ runner.temp }}/signed/attestation-chain.json" release/
           cp "${{ runner.temp }}/signed/gate-decision.json" release/
           echo "$ARTIFACT_REF" > release/COMMIT
@@ -628,7 +654,6 @@ jobs:
   # to the composite actions themselves is tested before it reaches the
   # jobs above that depend on them.
   actions-selftest:
-    # contents: read for the checkout; no step uses the job token.
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -644,10 +669,16 @@ jobs:
 
       # Forgejo port: the job image has no PyYAML (GitHub's hosted image has).
       - name: Install PyYAML for the transport tests
-        run: python3 -c 'import yaml' 2>/dev/null || (apt-get update -qq && apt-get install -y -qq python3-yaml >/dev/null)
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          python3 -c 'import yaml' 2>/dev/null || (apt-get update -qq && apt-get install -y -qq python3-yaml >/dev/null)
 
       - name: Run signing transport, diagnostics and selected-key tests
-        run: python3 .ci/test/test_transport.py
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          python3 .ci/test/test_transport.py
 
       - name: Run composite actions self-test
-        run: bash actions/test/run-local.sh
+        run: |
+          unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+          bash actions/test/run-local.sh

@@ -112,4 +112,6 @@ runs:
         INPUT_REQUIRE_LOG_ENTRIES: ${{ inputs.require-log-entries }}
         INPUT_OUTPUT: ${{ inputs.output }}
         INPUT_EXPECT: ${{ inputs.expect }}
-      run: bash "${GITHUB_ACTION_PATH}/gate.sh"
+      run: |
+        unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+        bash "${GITHUB_ACTION_PATH}/gate.sh"

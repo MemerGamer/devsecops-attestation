@@ -21,6 +21,9 @@ set -euo pipefail
 # as possible. ::add-mask:: is honored by both GitHub Actions and Forgejo
 # Actions runners.
 printf '::add-mask::%s\n' "${INPUT_SIGNING_KEY}"
+key="${INPUT_SIGNING_KEY}"
+declare +x key
+unset INPUT_SIGNING_KEY ATTEST_SIGNING_KEY
 
 if [ ! -f "${INPUT_RAW_RESULT}" ]; then
 	printf '[normalize-sign] error: raw-result not found: %s\n' "${INPUT_RAW_RESULT}" >&2
@@ -60,7 +63,7 @@ printf '[normalize-sign] attest sign --tool-format %s --chain %s\n' "${INPUT_TOO
 # ::add-mask:: above still covers the job log; this covers argv exposure.
 # The assignment is scoped to this one command and never touches the
 # script's own environment beyond it.
-ATTEST_SIGNING_KEY="${INPUT_SIGNING_KEY}" attest sign "${sign_args[@]}"
+ATTEST_SIGNING_KEY="$key" attest sign "${sign_args[@]}"
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
 	{

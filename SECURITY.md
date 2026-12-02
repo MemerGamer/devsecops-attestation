@@ -154,18 +154,37 @@ references none. `sign` runs on `push` to `main`, on `workflow_dispatch`
 and on a `pull_request` whose head repository is this repository, and never
 for the Dependabot or Renovate actors. Forgejo withholds secrets from fork
 pull requests (which also need the owner's approval to run) and from AGit
-pull requests, so `sign` fails closed there. The job fetches the exact
-source commit without credentials, installs a checksum-pinned Go, verifies
+pull requests, so `sign` fails closed there. The job fetches and checks
+out the exact source SHA, installs a checksum-pinned Go, verifies
 modules and runs only run steps and this commit's local composite actions.
 Scanner reports reach it through the F1 transport (bounded gzip/base64 job
 outputs with per-file SHA-256 digests and a chunk manifest), which `sign`
 verifies before signing. `publish` holds no signing secrets.
 
-These guards live in the workflow file and are only as trustworthy as its
-protection: the Forgejo branch protection on `main` (required checks, no
-direct pushes) and review of changes under `.forgejo/workflows/`. A chain
-signed on Forgejo is TEST-signed CI evidence; `verify: OK` or an
-`allow: true` decision from this workflow is not release authorization.
+**Trust boundary.** Anyone who can push a branch or dispatch a run is
+trusted with the TEST signing keys and the code that uses them. As verified
+on 2026-12-02, Hunor is the sole writer and site admin, and the user-owned
+repository has no collaborators. Same-repository PRs and dispatch runs
+therefore use TEST keys. Main branch protection requires checks and blocks
+direct pushes on main. Adding a collaborator, granting team access or adding
+an admin breaks the sole-writer assumption. Revisit the setup before widening
+access. The alternative is to enforce key-bearing signing on main through a
+server-side control and use synthetic keys for PRs. Forgejo signatures provide
+TEST-signed CI evidence, and release authorization is separate.
+
+### Forgejo Workflow Credentials
+
+The workflow's `permissions` declarations express GitHub compatibility
+intent. Forgejo 15 ignores job-level `permissions` and its automatic token
+can write to the repository in ordinary runs. Checkout's default `token`
+input still receives that credential with `persist-credentials: false`.
+Shell steps unset repository token aliases to limit accidental inheritance
+by child tools. The launching process can still access its initial
+environment. The protection depends on server-side authorization and trust
+in the workflow and runner. Artifact actions use a separate runtime token.
+
+Trivy and Gitleaks checksum lists come from the same distribution origins
+as their archives. Integrity verification therefore depends on those origins.
 
 ## Threat Model
 

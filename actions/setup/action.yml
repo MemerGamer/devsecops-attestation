@@ -67,4 +67,6 @@ runs:
         INPUT_DOWNLOAD_BASE_URL: ${{ inputs.download-base-url }}
         INPUT_INSTALL_DIR: ${{ inputs.install-dir }}
         INPUT_VERIFY_SIGNATURE: ${{ inputs.verify-signature }}
-      run: bash "${GITHUB_ACTION_PATH}/setup.sh"
+      run: |
+        unset GITHUB_TOKEN GITEA_TOKEN FORGEJO_TOKEN
+        bash "${GITHUB_ACTION_PATH}/setup.sh"
