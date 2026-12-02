@@ -1,6 +1,6 @@
 name: Build release inputs
 
-# No default token scopes; the job requests only what it uses.
+# GitHub-compatible permissions intent. Forgejo 15 ignores job-level permissions.
 permissions: {}
 
 on:
@@ -14,7 +14,7 @@ on:
         type: string
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -23,8 +23,7 @@ jobs:
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    # contents: read to fetch main and the tag. No write scope: the job
-    # uploads an artifact, never a release, tag or status.
+    # GitHub intent: read repository contents. Forgejo supplies its own token.
     permissions:
       contents: read
     steps:
@@ -41,17 +40,18 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid release tag' >&2; exit 1; }
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'invalid release tag' >&2; exit 1; }
           git -c credential.helper= fetch --no-tags origin \
             '+refs/heads/main:refs/remotes/origin/main' "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
           tag_object="$(git rev-parse --verify "refs/tags/$RELEASE_TAG")"
           [ "$(git cat-file -t "$tag_object")" = tag ] || { echo 'release tag must be annotated' >&2; exit 1; }
           commit="$(git rev-parse --verify "$tag_object^{commit}")"
+          # The ancestry check validates the selected commit. Tag authorization is server-side.
           git merge-base --is-ancestor "$commit" origin/main
           git checkout --detach "$commit"
           printf 'RELEASE_TAG=%s\nRELEASE_COMMIT=%s\nRELEASE_TAG_OBJECT=%s\n' "$RELEASE_TAG" "$commit" "$tag_object" >> "$GITHUB_ENV"
       - name: Build unsigned release inputs with isolated caches
-        run: bash scripts/release-build.sh
+        run: env -u GITHUB_TOKEN -u GH_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u GITLAB_TOKEN bash scripts/release-build.sh
       - name: Stage exact tag-derived input inventory
         run: |
           set -euo pipefail

@@ -79,7 +79,7 @@ optionally verifies the checksums file's cosign signature:
 ```yaml
 - uses: MemerGamer/devsecops-attestation/actions/setup@v0.4.0
   with:
-    version: "1.2.3"
+    version: "0.4.0"
     # verify-signature defaults to "true" and requires cosign on PATH (add
     # sigstore/cosign-installer before this step); set to "false" explicitly
     # to skip signature verification, e.g. for local/demo runs.
@@ -180,7 +180,7 @@ jobs:
     steps:
       # No checkout: only the released binaries are needed here.
       - uses: MemerGamer/devsecops-attestation/actions/setup@v0.4.0
-        with: { version: "1.2.3" }
+        with: { version: "0.4.0" }
       # Each artifact downloaded by exact name into its own directory, not
       # merged, so one artifact cannot silently overwrite another's file.
       - uses: actions/download-artifact@v4
@@ -317,7 +317,7 @@ public rehearsal precede the first new release:
 ```yaml
 - uses: https://forgejo.remote.kovacsbalinthunor.com/kbalinthunor/devsecops-attestation/actions/setup@v0.4.0
   with:
-    version: "1.2.3"
+    version: "0.4.0"
     download-base-url: https://forgejo.remote.kovacsbalinthunor.com/kbalinthunor/devsecops-attestation/releases/download
 ```
 

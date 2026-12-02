@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 from types import SimpleNamespace
 import yaml
@@ -74,24 +75,105 @@ class PublisherTests(unittest.TestCase):
                     with self.assertRaises(ValueError if code == 1 else subprocess.CalledProcessError):
                         publisher.check_ancestor('commit')
 
-    def test_github_copy_retains_original_failure_and_checks_mirror_once(self):
-        args = SimpleNamespace(tag='v0.5.0', github_repo='example/repo', forgejo_repo='example/repo', notes=Path('/notes'))
-        for cleanup_fails, mirror_fails in itertools.product((False, True), repeat=2):
-            original = RuntimeError('original create failure')
-            with self.subTest(cleanup=cleanup_fails, mirror=mirror_fails), \
-                 patch.object(publisher, 'run', side_effect=[original, RuntimeError('cleanup failure') if cleanup_fails else None]), \
-                 patch.object(publisher.subprocess, 'run', return_value=subprocess.CompletedProcess(['gh'], 0, '{"isDraft":true}')), \
-                 patch.object(publisher, 'mirror_check', side_effect=RuntimeError('mirror failure') if mirror_fails else None) as mirror, \
-                 patch('sys.stderr', new_callable=io.StringIO) as stderr:
-                with self.assertRaises(RuntimeError) as raised:
-                    publisher.github_copy(args, Path('/payload'), {})
-                self.assertIs(raised.exception, original)
+    def test_run_id_points_to_manual_download(self):
+        argv = ['release_publish.py', 'v0.5.0', '--baseline', '/unused', '--run-id', '42']
+        with patch.object(publisher, 'human_gate'), patch.object(sys, 'argv', argv), \
+             patch('sys.stderr', new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit) as failure:
+                publisher.main()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn('use --ci-output', stderr.getvalue())
+
+    def test_github_preflight_sees_drafts_on_later_pages(self):
+        args = SimpleNamespace(tag='v0.5.0', github_repo='example/repo')
+        releases = [[{'tag_name': 'v0.4.0'}], [{'tag_name': args.tag, 'draft': True}]]
+        responses = [SimpleNamespace(stdout=json.dumps(value))
+                     for value in ({'permissions': {'push': True}}, releases)]
+        with patch.object(publisher, 'run', side_effect=responses) as run:
+            with self.assertRaisesRegex(ValueError, 'draft already exists'):
+                publisher.github_preflight(args)
+        self.assertEqual(run.call_args.args[0], ['gh', 'api', '--hostname', 'github.com',
+                         '--paginate', '--slurp', 'repos/example/repo/releases?per_page=100'])
+
+    def test_github_cleanup_uses_only_the_returned_draft_id(self):
+        args = SimpleNamespace(tag='v0.5.0', github_repo='example/repo', forgejo_repo='example/repo')
+        draft = {'id': 42, 'tag_name': args.tag, 'draft': True}
+        for created in (False, True):
+            with self.subTest(created=created), patch.object(publisher, 'API') as api, \
+                 patch.object(publisher, 'github_preflight'), patch.object(publisher, 'ref_check'), \
+                 patch.object(publisher, 'run', return_value=SimpleNamespace(stdout='fake-token')), \
+                 patch.object(publisher, 'mirror_check') as mirror:
+                request = api.return_value.request
+                failure = RuntimeError('original failure')
+                request.side_effect = [draft, draft, None] if created else [failure]
+                with patch.object(publisher, 'inventories', side_effect=failure):
+                    with self.assertRaises(RuntimeError) as raised:
+                        publisher.github_copy(args, Path('/payload'), {}, 'notes', 'object', 'commit')
+                self.assertIs(raised.exception, failure)
+                writes = [call.args for call in request.call_args_list if len(call.args) > 1]
+                self.assertEqual([call[:2] for call in writes],
+                                 [('/releases', 'POST')] + ([('/releases/42', 'DELETE')] if created else []))
                 mirror.assert_called_once()
-                if cleanup_fails: self.assertIn('cleanup failure', stderr.getvalue())
-                if mirror_fails: self.assertIn('mirror failure', stderr.getvalue())
-        with patch.object(publisher, 'run'), patch.object(publisher, 'mirror_check') as mirror:
-            publisher.github_copy(args, Path('/payload'), {})
-            mirror.assert_called_once()
+
+    def test_publication_keeps_credentials_out_of_rebuild(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            args = SimpleNamespace(tag='v0.5.0', forgejo_repo='example/forge', github_repo='example/mirror',
+                                   baseline=directory/'baseline.json', ci_output=directory, key=directory/'key')
+            with patch.dict(os.environ, {'FORGEJO_TOKEN': 'fake-forge', 'GH_TOKEN': 'fake-github'}), \
+                 patch.object(publisher, 'human_gate'), patch.object(publisher, 'CHECKER', Path(__file__)), \
+                 patch.object(publisher, 'git', side_effect=['commit', 'object', 'tag']), \
+                 patch.object(publisher, 'check_release_key'), patch.object(publisher, 'check_ancestor'), \
+                 patch.object(publisher, 'ref_check'), patch.object(publisher, 'statuses'), \
+                 patch.object(publisher, 'API') as api, patch.object(publisher, 'github_preflight') as preflight, \
+                 patch.object(publisher.assets, 'validate'), patch.object(publisher.shutil, 'copytree'), \
+                 patch.object(publisher, 'run', side_effect=[None, None, ValueError('stop at rebuild')]) as run:
+                api.return_value.release.side_effect = urllib.error.HTTPError('', 404, '', {}, None)
+                with self.assertRaisesRegex(ValueError, 'stop at rebuild'):
+                    publisher.publish(args)
+                self.assertNotIn('FORGEJO_TOKEN', os.environ)
+                self.assertEqual(api.call_args.args[1], 'fake-forge')
+                preflight.assert_called_once_with(args)
+                for call in run.call_args_list:
+                    self.assertEqual(set(call.kwargs['env']), {'PATH', 'LC_ALL', 'HOME', 'RELEASE_TAG'})
+                    self.assertEqual(call.kwargs['env']['RELEASE_TAG'], args.tag)
+
+    def test_canonical_key_is_checked_in_tagged_tree(self):
+        args = SimpleNamespace(forgejo_repo='kbalinthunor/devsecops-attestation')
+        with tempfile.TemporaryDirectory() as scratch, patch.object(publisher, 'ROOT', Path(scratch)):
+            key = Path(scratch)/publisher.KEY_FILE
+            key.parent.mkdir(parents=True)
+            key.write_text('local replacement')
+            with patch.object(publisher, 'git', return_value='PLACEHOLDER') as git:
+                with self.assertRaisesRegex(ValueError, 'tagged release public key.*PLACEHOLDER'):
+                    publisher.check_release_key(args, 'tagged-commit')
+                git.assert_called_once_with('show', 'tagged-commit:'+publisher.KEY_FILE)
+
+    def test_spdx_archive_binding_and_normalization(self):
+        name = 'devsecops-attestation_0.5.0_linux_amd64.tar.gz'
+        checksum = 'a'*64
+        root = {'name': name, 'SPDXID': 'SPDXRef-Archive', 'downloadLocation': 'NOASSERTION',
+                'checksums': [{'algorithm': 'SHA256', 'checksumValue': checksum}]}
+        document = {'spdxVersion': 'SPDX-2.3', 'dataLicense': 'CC0-1.0', 'SPDXID': 'SPDXRef-DOCUMENT',
+                    'name': name, 'documentNamespace': 'https://example.test/first',
+                    'creationInfo': {'created': '2026-01-01T00:00:00Z', 'creators': ['Tool: syft']},
+                    'packages': [root], 'relationships': [{'spdxElementId': 'SPDXRef-DOCUMENT',
+                        'relationshipType': 'DESCRIBES', 'relatedSpdxElement': 'SPDXRef-Archive'}]}
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch)/'archive.spdx.json'
+            path.write_text(json.dumps(document))
+            first = assets.normalized_spdx(path, name, checksum)
+            document['documentNamespace'] = 'https://example.test/second'
+            document['creationInfo']['created'] = '2026-01-02T00:00:00Z'
+            path.write_text(json.dumps(document))
+            self.assertEqual(first, assets.normalized_spdx(path, name, checksum))
+            for invalid_document, expected_name, expected_hash in [
+                (document, 'wrong.zip', checksum), (document, name, 'b'*64),
+                ({'test': 'throwaway'}, name, checksum),
+            ]:
+                path.write_text(json.dumps(invalid_document))
+                with self.assertRaisesRegex(ValueError, 'invalid release SPDX'):
+                    assets.normalized_spdx(path, expected_name, expected_hash)
 
     def test_missing_cosign_is_a_ci_failure(self):
         with patch.dict(os.environ, {'CI': 'false', 'COSIGN_TEST_BIN': '/missing/cosign'}):
@@ -627,11 +709,20 @@ shutil.copyfile(source,args[args.index('-o')+1])
                 self.env = base
 
     def test_unmodified_action_placeholder_fails_closed(self):
-        self.real_cosign()
-        shutil.copyfile(ROOT/'actions/setup/release-keys/release-v1.pub', self.action/'release-keys/release-v1.pub')
-        result = self.execute()
-        self.assertIn('release public key contains PLACEHOLDER', result.stderr)
-        self.assert_failed_cleanly(result)
+        self.env['INPUT_VERIFY_SIGNATURE'] = 'true'
+        cosign = self.bin/'cosign'
+        called = self.path/'cosign-called'
+        cosign.write_text(f'#!/bin/sh\ntouch "{called}"\nexit 90\n')
+        cosign.chmod(0o755)
+        (self.action/'release-keys/release-v1.pub').write_text('PLACEHOLDER\n')
+        for verify in ('true', 'false'):
+            with self.subTest(verify_signature=verify):
+                self.env['INPUT_VERIFY_SIGNATURE'] = verify
+                result = self.execute()
+                self.assertIn('release public key contains PLACEHOLDER', result.stderr)
+                self.assertFalse(called.exists())
+                self.assertFalse((self.path/'urls').exists())
+                self.assert_failed_cleanly(result)
 
 
 class CosignPolicyTests(unittest.TestCase):

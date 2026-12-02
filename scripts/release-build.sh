@@ -4,6 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mode="${1:-release}"
 case "${mode}" in release | --build-only) ;; *) echo 'invalid release build mode' >&2; exit 1 ;; esac
+unset GITHUB_TOKEN GH_TOKEN GITEA_TOKEN FORGEJO_TOKEN GITLAB_TOKEN
+release_tag="${RELEASE_TAG:?validated RELEASE_TAG is required}"
+[[ "${release_tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+	echo 'invalid release tag' >&2; exit 1;
+}
 umask 077
 build_home="$(mktemp -d "${TMPDIR:-/tmp}/release-build.XXXXXX")"
 trap 'rm -rf "${build_home}"' EXIT
@@ -18,7 +23,7 @@ export RELEASE_TOOLS_DIR="${PWD}/.release-tools"
 bash .ci/install-release-tools.sh
 tool_path="${RELEASE_TOOLS_DIR}:$(cat "${build_home}/path"):/usr/bin:/bin"
 build_env=(env -i "PATH=${tool_path}" "HOME=${build_home}" LC_ALL=C
-	"GOROOT=${GOROOT}" GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=-mod=readonly
+	"GORELEASER_CURRENT_TAG=${release_tag}" "GOROOT=${GOROOT}" GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=-mod=readonly
 	"GOCACHE=${GOCACHE}" "GOMODCACHE=${GOMODCACHE}" CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0
 	"GOPROXY=https://proxy.golang.org,direct" GOSUMDB=sum.golang.org)
 "${build_env[@]}" go mod verify

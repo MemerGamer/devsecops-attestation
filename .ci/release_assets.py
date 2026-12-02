@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Strict release inventories shared by CI staging and the local publisher."""
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import re
@@ -8,6 +9,7 @@ import stat
 import tarfile
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 TARGETS = ('darwin_amd64', 'darwin_arm64', 'linux_amd64', 'linux_arm64', 'windows_amd64')
 BINARIES = ('keygen', 'attest', 'verify', 'gate')
@@ -62,6 +64,50 @@ def validate(directory, tag, bundle=False):
         if digest(directory/name) != checksum:
             raise ValueError(f'digest mismatch: {name}')
     return entries
+
+
+def normalized_spdx(path, archive, checksum):
+    """Check the pinned Syft SPDX 2.3 document and its described source package."""
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8'))
+        if (doc['spdxVersion'], doc['dataLicense'], doc['SPDXID']) != ('SPDX-2.3', 'CC0-1.0', 'SPDXRef-DOCUMENT'):
+            raise ValueError('invalid SPDX header')
+        if not isinstance(doc['name'], str) or not doc['name'].strip():
+            raise ValueError('missing document name')
+        namespace = doc['documentNamespace']
+        if not urlsplit(namespace).scheme or '#' in namespace or any(c.isspace() for c in namespace):
+            raise ValueError('invalid document namespace')
+        creation = doc['creationInfo']
+        datetime.strptime(creation['created'], '%Y-%m-%dT%H:%M:%SZ')
+        if not isinstance(creation['creators'], list) or not creation['creators'] or not all(
+                re.fullmatch(r'(Person|Organization|Tool): .+', creator) for creator in creation['creators']):
+            raise ValueError('invalid SPDX creators')
+        packages = doc['packages']
+        relations = doc['relationships']
+        if not isinstance(packages, list) or not isinstance(relations, list):
+            raise ValueError('invalid SPDX package or relationship list')
+        package_ids = set()
+        for package in packages:
+            identifier = package['SPDXID']
+            if (not re.fullmatch(r'SPDXRef-[A-Za-z0-9.-]+', identifier) or identifier in package_ids
+                    or identifier == doc['SPDXID'] or not isinstance(package['name'], str)
+                    or not package['name'] or not isinstance(package['downloadLocation'], str)
+                    or not package['downloadLocation']):
+                raise ValueError('invalid SPDX package')
+            package_ids.add(identifier)
+        described = [rel['relatedSpdxElement'] for rel in relations
+                     if rel['spdxElementId'] == doc['SPDXID'] and rel['relationshipType'] == 'DESCRIBES']
+        roots = [package for package in packages if package['SPDXID'] in described]
+        if len(described) != 1 or len(roots) != 1 or roots[0]['name'] != archive:
+            raise ValueError('SPDX document does not describe the intended archive')
+        hashes = [entry['checksumValue'] for entry in roots[0]['checksums'] if entry['algorithm'] == 'SHA256']
+        if hashes != [checksum]:
+            raise ValueError('SPDX archive checksum differs from the inventory')
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f'{path.name}: invalid release SPDX: {error}') from error
+    del creation['created']
+    del doc['documentNamespace']
+    return doc
 
 
 def rebuild_manifest(directory, tag):

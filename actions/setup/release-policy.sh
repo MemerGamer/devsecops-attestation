@@ -124,6 +124,18 @@ release_cosign_exec() (
 	clean_cosign "$@"
 )
 
+release_key_check() {
+	local key="$1/release-keys/release-v1.pub"
+	[ -s "${key}" ] && [ -r "${key}" ] || {
+		echo 'release public key is missing or unreadable' >&2
+		return 1
+	}
+	if grep -q PLACEHOLDER "${key}"; then
+		echo 'release public key contains PLACEHOLDER; complete the release-key ceremony first' >&2
+		return 1
+	fi
+}
+
 release_verify() {
 	# Arguments: action directory, version, manifest, bundle. All paths absolute.
 	local action_dir="$1" version="$2" manifest="$3" bundle="$4"
@@ -137,10 +149,7 @@ release_verify() {
 			--certificate-github-workflow-repository=MemerGamer/devsecops-attestation
 		) ;;
 	*)
-		if grep -q PLACEHOLDER "${action_dir}/release-keys/release-v1.pub"; then
-			echo 'release public key contains PLACEHOLDER; complete the release-key ceremony first' >&2
-			return 1
-		fi
+		release_key_check "${action_dir}" || return 1
 		identity_args=(--key "${action_dir}/release-keys/release-v1.pub") ;;
 	esac
 	release_cosign verify-blob "${identity_args[@]}" --bundle "${bundle}" \

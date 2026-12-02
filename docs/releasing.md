@@ -23,9 +23,9 @@ writes. V1/V2 (installed Forgejo API, status contexts, protected-tag behavior,
 and tag events), V6 (runner-image syft execution), V7/V8 (gh failure
 behavior and artifact API transport), V7a (CI/local reproducibility), V12
 (mirror latency and complete distribution checks) still need the public
-rehearsal. No server settings or credentials were changed. Artifact API
-support must be demonstrated before relying on `--run-id`; `--ci-output`
-accepts a fresh private download for independent checking.
+rehearsal. Forgejo 15.0.12 exposes run metadata without artifact list or
+download endpoints in its Swagger. Download and unpack the artifact
+privately and pass its contents with `--ci-output`.
 
 ## V5 evidence (2026-11-16)
 
@@ -108,8 +108,11 @@ two Cosign binaries match their GitHub release asset digests, and their
 signer `keyless@projectsigstore.iam.gserviceaccount.com` (issuer
 `https://accounts.google.com`). Both installers download over HTTPS only
 (TLS 1.2 or later), and pins must name `https://github.com/` assets. The
-release workflow has no default token scopes; its job requests
-`contents: read`. Each action reference names its source explicitly and is
+release workflow declares `contents: read` for GitHub compatibility. Forgejo
+15 ignores job-level permissions and its automatic token can write in
+ordinary jobs. Checkout disables credential persistence, and the build
+wrapper, installers and Syft run without repository token variables.
+Each action reference names its source explicitly and is
 pinned to the commit of its tag (checkout v7.0.1, Forgejo upload-artifact v5).
 
 The installed official binaries passed `goreleaser check` and completed
@@ -179,6 +182,8 @@ than deleting keys to rerun the ceremony.
    peeled commit on GitHub before creating any GitHub release.
 3. `release.yml` validates an existing annotated stable tag, resolves its
    commit once, checks ancestry against origin/main and checks out that SHA.
+   Tag creation authorization depends on Forgejo tag protection. The workflow
+   ancestry guard runs after tag creation.
    It uses fresh caches, the SHA-pinned Go toolchain and SHA-pinned
    GoReleaser/syft. `go mod verify` and a tidy-with-no-diff hook are required.
    GoReleaser runs with `--skip=publish,sign,docker`; publishing is also
@@ -194,19 +199,30 @@ CI output remains untrusted until the publisher completes all comparisons.
 
 ## Local publication
 
-After the key and build-tool pin audits, Hunor runs on pc at an interactive
+Before each release, Hunor re-verifies the Forgejo `v*` protected-tag rule,
+its sole allowed user `kbalinthunor`, and the empty team list. The read-only
+check on 2026-12-02 found those settings on Forgejo 15.0.12. They restrict
+Git pushes and deletions of matching tags. The Forgejo implementation also
+checks tag protection when the release API creates a tag. That API path
+has yet to be verified on this instance. Deleting the release object alone
+is a repository write and falls outside tag protection. Recheck repository
+write access and how the installed version applies the rule to release API
+operations before publication.
+
+Download the successful tag-bound `release-input-v0.5.0` artifact into a
+fresh private directory and unpack it there. After the key and build-tool
+pin audits, Hunor runs on pc at an interactive
 terminal (the script refuses CI and noninteractive callers):
 
 ```sh
 scripts/release-publish.sh v0.5.0 \
-  --run-id RUN_ID \
+  --ci-output /absolute/fresh/private/artifact-directory \
   --baseline /absolute/private/release-v0.5.0/baseline.json \
   --key /home/hunor/.local/share/devsecops-release/cosign.key \
   --notes /absolute/reviewed-release-notes.md
 ```
 
-Use `--ci-output /absolute/fresh/private/artifact-directory` instead of
-`--run-id` for a manually downloaded artifact. Supply the Forgejo token in
+Supply the Forgejo token in
 the local environment, never in argv or a new credentials file. GitHub
 writes use Hunor's existing gh login. Passphrases are entered interactively
 by Hunor into Cosign; the clean Cosign environment inherits no password.
@@ -214,7 +230,9 @@ by Hunor into Cosign; the clean Cosign environment inherits no password.
 The publisher requires both `DevSecOps Attested Pipeline / sign (push)` and
 `DevSecOps Attested Pipeline / publish (push)` to succeed on the tagged SHA.
 The latest status for each context wins. Published releases and existing
-drafts cause a stop for rollback review; stale drafts are never reused.
+drafts cause a stop for rollback review. The publisher lists GitHub releases
+with authenticated `gh api` before signing. Canonical verification requires
+the public key from the tagged tree to match the local action key.
 
 It derives five archive names from the validated tag, for darwin/amd64,
 darwin/arm64, linux/amd64, linux/arm64 and windows/amd64. Each has exactly one
@@ -224,7 +242,10 @@ two ASCII spaces, an expected basename and newline. Extra, missing,
 duplicate, other-version, unsafe-path, malformed and symlink entries fail.
 It hashes validated names only. It compares all 20 independently rebuilt
 binaries, exact archive member sets and the tagged LICENSE, README and
-policy bytes. It regenerates SBOMs twice. If local outputs differ, notes
+policy bytes. Each CI SBOM must be an SPDX 2.3 document whose described
+source package matches the archive name and SHA-256 in the inventory.
+The publisher regenerates each SBOM twice and ignores the creation time
+and document namespace during comparison. If local catalogs still differ, notes
 must contain exactly: "SBOMs are signed but not independently checked".
 A deterministic mismatch stops publication.
 
@@ -253,11 +274,13 @@ the publisher relies on Hunor's installed, logged-in `gh`. A baseline outside th
 names, sizes and digests. Checked files become read-only; hashes are checked
 before every upload. Build metadata and diagnostics are not release assets.
 
-Forgejo is published from these verified local files. The GitHub command
-uses `gh release create --verify-tag`, the same notes and exactly the same
-twelve files. It never creates a missing tag. On a failed GitHub command,
-a remaining draft is deleted without `--cleanup-tag`, with a ref check
-after cleanup. Published releases and tags are not deleted by failure cleanup.
+Forgejo is published from these verified local files. The publisher checks
+the mirrored GitHub tag, creates a draft through the authenticated GitHub
+API and uploads the twelve files to that draft ID with the reviewed notes
+snapshot. It checks the asset inventory and ref before publishing the
+draft. Failure cleanup can delete only the draft with the ID returned to
+this invocation. A lost create response requires Hunor to review the
+remote state. The mirror checker runs after GitHub writes.
 
 ## Distribution checks and external dependency
 

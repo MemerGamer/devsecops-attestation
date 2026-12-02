@@ -5,7 +5,6 @@ import contextlib
 import filecmp
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -33,6 +32,7 @@ PAIRS = {
 }
 # Release signing uses the same Cosign pin as scripts/release-key-ceremony.sh.
 COSIGN_PIN = 'cosign-v3.1.4'
+CANONICAL_REPO = 'kbalinthunor/devsecops-attestation'
 CI_NAMES = ('CI', 'GITHUB_ACTIONS', 'FORGEJO_ACTIONS', 'GITEA_ACTIONS', 'GITHUB_RUN_ID', 'GITEA_RUN_ID', 'FORGEJO_RUN_ID', 'RUNNER_ENVIRONMENT')
 
 
@@ -40,8 +40,12 @@ def run(args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def tool_env():
+    return {'PATH': os.environ.get('PATH', os.defpath), 'LC_ALL': 'C'}
+
+
 def git(*args, cwd=ROOT):
-    return subprocess.check_output(['git', *args], cwd=cwd, text=True).strip()
+    return subprocess.check_output(['git', *args], cwd=cwd, text=True, env=tool_env()).strip()
 
 
 def human_gate():
@@ -117,7 +121,7 @@ def ref_check(url, tag, tag_object, commit):
 def mirror_check(forge_repo, github_repo):
     if not CHECKER.is_file():
         raise ValueError(f'required external mirror checker missing: {CHECKER}')
-    result = run(['bash', str(CHECKER), f'{FORGE}/{forge_repo}.git', f'https://github.com/{github_repo}.git'], capture_output=True, text=True)
+    result = run(['bash', str(CHECKER), f'{FORGE}/{forge_repo}.git', f'https://github.com/{github_repo}.git'], capture_output=True, text=True, env=tool_env())
     print(result.stdout, end='')
     if 'identical' not in result.stdout.lower():
         raise ValueError('mirror checker did not report identical refs')
@@ -167,20 +171,21 @@ def install_checks(directory, tag, base, local, cosign=None):
 
 def distribution(args, local, baseline, record, cosign=None):
     mirror_check(args.forgejo_repo, args.github_repo)
-    copies, inventories_before = [], []
-    for forge, api, repo_url, base in [
-        ('forgejo', API(f'{FORGE}/api/v1/repos/{args.forgejo_repo}'), f'{FORGE}/{args.forgejo_repo}.git', f'{FORGE}/{args.forgejo_repo}/releases/download'),
-        ('github', API(f'https://api.github.com/repos/{args.github_repo}'), f'https://github.com/{args.github_repo}.git', f'https://github.com/{args.github_repo}/releases/download')]:
-        ref_check(repo_url, args.tag, record['tag_object'], record['commit'])
-        release = api.release(args.tag)
-        if release.get('tag_name') != args.tag or release.get('draft') is not False or not release.get('published_at'):
-            raise ValueError('release is not published for the exact requested tag')
-        release_id = release['id']
-        before = inventories(api, release_id, baseline)
-        inventories_before.append((api, release_id, before))
-        with tempfile.TemporaryDirectory(prefix='release-distribution-'+forge+'-') as scratch:
-            downloaded = Path(scratch)/'assets'
-            downloaded.mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(prefix='release-downloads-') as attempt:
+        copies, inventories_before = [], []
+        for forge, api, repo_url, base in [
+            ('forgejo', API(f'{FORGE}/api/v1/repos/{args.forgejo_repo}'), f'{FORGE}/{args.forgejo_repo}.git', f'{FORGE}/{args.forgejo_repo}/releases/download'),
+            ('github', API(f'https://api.github.com/repos/{args.github_repo}'), f'https://github.com/{args.github_repo}.git', f'https://github.com/{args.github_repo}/releases/download')]:
+            ref_check(repo_url, args.tag, record['tag_object'], record['commit'])
+            release = api.release(args.tag)
+            if release.get('tag_name') != args.tag or release.get('draft') is not False or not release.get('published_at'):
+                raise ValueError('release is not published for the exact requested tag')
+            release_id = release['id']
+            before = inventories(api, release_id, baseline)
+            inventories_before.append((api, release_id, before))
+            scratch = Path(attempt)/forge
+            downloaded = scratch/'assets'
+            downloaded.mkdir(mode=0o700, parents=True)
             for name in baseline:
                 fetch(f'{base}/{args.tag}/{name}', downloaded/name)
             assets.check_baseline(downloaded, baseline, args.tag)
@@ -188,19 +193,14 @@ def distribution(args, local, baseline, record, cosign=None):
                 if not filecmp.cmp(local/name, downloaded/name, shallow=False):
                     raise ValueError('downloaded bytes differ from baseline')
             verify(downloaded, args.tag, cosign)
-            install_checks(Path(scratch), args.tag, base, local, cosign)
-            # Keep both downloaded sets until the direct comparison below.
-            copy = args.baseline.parent/('download-'+forge)
-            shutil.copytree(downloaded, copy)
-            copies.append(copy)
-    for name in baseline:
-        if not filecmp.cmp(copies[0]/name, copies[1]/name, shallow=False):
-            raise ValueError('Forgejo and GitHub bytes differ')
-    for api, release_id, before in inventories_before:
-        if inventories(api, release_id, baseline) != before:
-            raise ValueError('attached assets changed during distribution checking')
-    for copy in copies:
-        shutil.rmtree(copy)
+            install_checks(scratch, args.tag, base, local, cosign)
+            copies.append(downloaded)
+        for name in baseline:
+            if not filecmp.cmp(copies[0]/name, copies[1]/name, shallow=False):
+                raise ValueError('Forgejo and GitHub bytes differ')
+        for api, release_id, before in inventories_before:
+            if inventories(api, release_id, baseline) != before:
+                raise ValueError('attached assets changed during distribution checking')
     print('distribution verified: refs, both complete inventories, all twelve files, signatures and ten installs')
 
 
@@ -213,33 +213,6 @@ def statuses(api, commit):
     for context in ['DevSecOps Attested Pipeline / sign (push)', 'DevSecOps Attested Pipeline / publish (push)']:
         if latest.get(context, {}).get('status', latest.get(context, {}).get('state')) != 'success':
             raise ValueError('required tagged-commit status is not success: '+context)
-
-
-def ci_input(api, run_id, tag, commit, destination):
-    run_data = api.request(f'/actions/runs/{run_id}')
-    if run_data.get('head_sha') != commit or run_data.get('status') != 'completed' or run_data.get('conclusion') != 'success':
-        raise ValueError('CI artifact run is not successful for the tagged SHA')
-    listing = api.request(f'/actions/runs/{run_id}/artifacts')
-    if not isinstance(listing, dict) or not isinstance(listing.get('artifacts'), list):
-        raise ValueError('malformed CI artifact inventory')
-    matched = [a for a in listing['artifacts'] if a.get('name') == 'release-input-'+tag and not a.get('expired')]
-    if len(matched) != 1:
-        raise ValueError('expected exactly one tag-bound CI artifact')
-    # Forgejo artifact API capabilities must be proven in rehearsal (V8).
-    url = api.base+f'/actions/artifacts/{matched[0]["id"]}/zip'
-    req = urllib.request.Request(url, headers={'Authorization': 'token '+api.token})
-    with api.opener.open(req, timeout=300) as response:
-        raw = response.read()
-    destination.mkdir(mode=0o700)
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        if sorted(i.filename for i in archive.infolist()) != sorted(assets.names(tag)+['checksums.txt']):
-            raise ValueError('unexpected CI artifact zip inventory')
-        for item in archive.infolist():
-            kind = stat.S_IFMT(item.external_attr >> 16)
-            if item.is_dir() or kind not in (0, stat.S_IFREG):
-                raise ValueError('CI artifact contains nonregular files')
-            (destination/item.filename).write_bytes(archive.read(item))
-    assets.validate(destination, tag)
 
 
 def private_key_path(key):
@@ -294,7 +267,7 @@ def pinned_cosign(scratch):
     else:
         try:
             run(['bash', str(ROOT/'.ci/install-release-tools.sh'), COSIGN_PIN],
-                env=dict(os.environ, RELEASE_TOOLS_DIR=str(scratch/'tools')))
+                env=dict(tool_env(), RELEASE_TOOLS_DIR=str(scratch/'tools')))
         except subprocess.CalledProcessError as error:
             raise ValueError(f'cosign is not on PATH and the pinned {COSIGN_PIN} install failed') from error
         installed = scratch/'tools'/COSIGN_PIN
@@ -318,7 +291,7 @@ def signing_cosign():
 def consumer_env(cosign, env=None):
     """Environment for consumer-policy verification. With a pinned Cosign, its
     private directory (holding only `cosign`, SHA-256 rechecked here) is first on PATH."""
-    env = dict(os.environ if env is None else env)
+    env = dict(tool_env() if env is None else env)
     if cosign is None:
         return env
     binary = cosign.binary
@@ -334,28 +307,72 @@ def sign(directory, key, cosign):
     # release_cosign_pinned rechecks the SHA-256 before every execution.
     run(['bash', '-euo', 'pipefail', '-c',
          'source "$1/release-policy.sh"; release_cosign_pinned "$4" "$5" "$6" sign-blob --key "$2" --bundle "$3/checksums.txt.sigstore.json" --new-bundle-format=true --use-signing-config=false --tlog-upload=true --rekor-url=https://rekor.sigstore.dev "$3/checksums.txt"',
-         'release-sign', str(ROOT/'actions/setup'), str(key), str(directory), str(cosign.binary), cosign.sha256, cosign.version])
+         'release-sign', str(ROOT/'actions/setup'), str(key), str(directory), str(cosign.binary), cosign.sha256, cosign.version], env=tool_env())
 
 
 def check_ancestor(commit):
-    result = subprocess.run(['git', 'merge-base', '--is-ancestor', commit, 'origin/main'], cwd=ROOT, check=False)
+    result = subprocess.run(['git', 'merge-base', '--is-ancestor', commit, 'origin/main'], cwd=ROOT, check=False, env=tool_env())
     if result.returncode == 1:
         raise ValueError('tagged commit is not an ancestor of origin/main')
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, result.args)
 
 
-def github_copy(args, payload, baseline):
-    # gh uses Hunor's existing login; it may never create a missing tag.
+def github_env():
+    names = ('HOME', 'XDG_CONFIG_HOME', 'GH_CONFIG_DIR', 'GH_TOKEN', 'GITHUB_TOKEN')
+    return dict(tool_env(), GH_PROMPT_DISABLED='1',
+                **{name: os.environ[name] for name in names if name in os.environ})
+
+
+def github_preflight(args):
+    endpoint = f'repos/{args.github_repo}'
+    command = ['gh', 'api', '--hostname', 'github.com']
+    env = github_env()
+    # GitHub only includes drafts for callers with push access.
+    repo = json.loads(run([*command, endpoint], env=env, capture_output=True, text=True).stdout)
+    if repo.get('permissions', {}).get('push') is not True:
+        raise ValueError('GitHub draft preflight requires an authenticated login with push access')
+    response = run([*command, '--paginate', '--slurp', endpoint+'/releases?per_page=100'],
+                   env=env, capture_output=True, text=True)
+    pages = json.loads(response.stdout)
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        raise ValueError('malformed GitHub release listing')
+    if any(item['tag_name'] == args.tag for page in pages for item in page):
+        raise ValueError('GitHub release or draft already exists; stop and review rollback')
+
+
+def github_copy(args, payload, baseline, notes, tag_object, commit):
+    github_preflight(args)
+    ref_check(f'https://github.com/{args.github_repo}.git', args.tag, tag_object, commit)
+    token = run(['gh', 'auth', 'token', '--hostname', 'github.com'], env=github_env(),
+                capture_output=True, text=True).stdout.strip()
+    if not token:
+        raise ValueError('GitHub authentication returned an empty token')
+    api = API(f'https://api.github.com/repos/{args.github_repo}', token)
+    uploads = API(f'https://uploads.github.com/repos/{args.github_repo}', token)
+    release_path = None
     try:
-        run(['gh', 'release', 'create', args.tag, '--repo', args.github_repo, '--verify-tag', '--title', args.tag,
-             '--notes-file', str(args.notes), *[str(payload/n) for n in sorted(baseline)]])
+        release = api.request('/releases', 'POST', json.dumps({
+            'tag_name': args.tag, 'name': args.tag, 'body': notes, 'draft': True, 'target_commitish': commit,
+        }).encode())
+        release_id = release.get('id')
+        if type(release_id) is not int or release_id <= 0 or release.get('tag_name') != args.tag or release.get('draft') is not True:
+            raise ValueError('GitHub did not return the new draft ID for the requested tag')
+        release_path = f'/releases/{release_id}'
+        for name in sorted(baseline):
+            assets.check_baseline(payload, baseline, args.tag)
+            uploads.request(f'{release_path}/assets?name='+urllib.parse.quote(name),
+                            'POST', (payload/name).read_bytes(), 'application/octet-stream')
+        inventories(api, release_id, baseline)
+        ref_check(f'https://github.com/{args.github_repo}.git', args.tag, tag_object, commit)
+        api.request(release_path, 'PATCH', b'{"draft":false}')
     except Exception:
-        # Preserve the publication failure even if cleanup or ref checking fails.
+        # A failed create with no returned ID leaves cleanup to Hunor.
         try:
-            view = subprocess.run(['gh', 'release', 'view', args.tag, '--repo', args.github_repo, '--json', 'isDraft'], capture_output=True, text=True)
-            if view.returncode == 0 and json.loads(view.stdout).get('isDraft') is True:
-                run(['gh', 'release', 'delete', args.tag, '--repo', args.github_repo, '--yes'])
+            if release_path is not None:
+                current = api.request(release_path)
+                if current.get('draft') is True and current.get('tag_name') == args.tag and current.get('id') == release_id:
+                    api.request(release_path, 'DELETE')
         except Exception as cleanup_error:
             print('github draft cleanup also failed: '+str(cleanup_error), file=sys.stderr)
         try:
@@ -363,21 +380,33 @@ def github_copy(args, payload, baseline):
         except Exception as mirror_error:
             print('post-write mirror check also failed: '+str(mirror_error), file=sys.stderr)
         raise
-    else:
-        mirror_check(args.forgejo_repo, args.github_repo)
+    mirror_check(args.forgejo_repo, args.github_repo)
+
+
+KEY_FILE = 'actions/setup/release-keys/release-v1.pub'
+
+
+def check_release_key(args, commit):
+    public_key = (ROOT/KEY_FILE).read_text()
+    if args.forgejo_repo == CANONICAL_REPO:
+        tagged_key = git('show', f'{commit}:{KEY_FILE}')
+        if not tagged_key or 'PLACEHOLDER' in tagged_key:
+            raise ValueError('tagged release public key is missing or contains PLACEHOLDER')
+        if tagged_key != public_key.strip():
+            raise ValueError('local release public key differs from the tagged key')
+    if not public_key.strip() or 'PLACEHOLDER' in public_key:
+        raise ValueError('Hunor must complete and review the release-key ceremony first')
 
 
 def publish(args):
     human_gate()
     if not CHECKER.is_file():
         raise ValueError(f'required external mirror checker missing: {CHECKER}')
-    if 'PLACEHOLDER' in (ROOT/'actions/setup/release-keys/release-v1.pub').read_text():
-        raise ValueError('Hunor must complete and review the release-key ceremony first')
     if args.baseline.exists():
         raise ValueError('baseline already exists; use --check-distribution or a fresh path')
     if args.key is None:
         raise ValueError('--key is required for publication')
-    token = os.environ.get('FORGEJO_TOKEN')
+    token = os.environ.pop('FORGEJO_TOKEN', None)
     if not token:
         raise ValueError('FORGEJO_TOKEN must be supplied in the local environment')
     forge_api = API(f'{FORGE}/api/v1/repos/{args.forgejo_repo}', token)
@@ -385,47 +414,47 @@ def publish(args):
     tag_object = git('rev-parse', 'refs/tags/'+args.tag)
     if git('cat-file', '-t', tag_object) != 'tag':
         raise ValueError('release tag must be annotated')
+    check_release_key(args, commit)
     check_ancestor(commit)
     for url in [f'{FORGE}/{args.forgejo_repo}.git', f'https://github.com/{args.github_repo}.git']:
         ref_check(url, args.tag, tag_object, commit)
     statuses(forge_api, commit)
     # Existing published releases are never replaced. Drafts require separate
     # Hunor cleanup; the publisher does not reuse potentially stale inputs.
-    for api in [forge_api, API(f'https://api.github.com/repos/{args.github_repo}')]:
-        try:
-            api.release(args.tag)
-        except urllib.error.HTTPError as error:
-            if error.code != 404:
-                raise
-        else:
-            raise ValueError('release or draft already exists; stop and review rollback')
+    try:
+        forge_api.release(args.tag)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+    else:
+        raise ValueError('Forgejo release or draft already exists; stop and review rollback')
+    github_preflight(args)
     args.baseline.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='release-verified-', dir=args.baseline.parent))
     payload = work/'upload'
-    if args.ci_output:
-        assets.validate(args.ci_output, args.tag)
-        shutil.copytree(args.ci_output, payload, symlinks=True)
-    else:
-        ci_input(forge_api, args.run_id, args.tag, commit, payload)
-    assets.validate(payload, args.tag)
+    assets.validate(args.ci_output, args.tag)
+    shutil.copytree(args.ci_output, payload, symlinks=True)
+    entries = assets.validate(payload, args.tag)
     source = work/'source'
-    run(['git', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', str(ROOT), str(source)])
-    run(['git', '-C', str(source), 'checkout', '--quiet', '--detach', commit])
+    build_env = dict(tool_env(), HOME=str(work), RELEASE_TAG=args.tag)
+    run(['git', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', str(ROOT), str(source)], env=build_env)
+    run(['git', '-C', str(source), 'checkout', '--quiet', '--detach', commit], env=build_env)
     # Build via the tagged, pinned toolchain and tools, with fresh caches.
-    run(['bash', str(source/'scripts/release-build.sh'), '--build-only'], cwd=source)
+    run(['bash', str(source/'scripts/release-build.sh'), '--build-only'], cwd=source, env=build_env)
     assets.compare_build(payload, args.tag, source, source/'dist/artifacts.json')
     sbom_unchecked = False
     for name in assets.names(args.tag):
         if not name.endswith(('.tar.gz', '.zip')):
             continue
+        ci_sbom = assets.normalized_spdx(payload/(name+'.sbom.json'), name, entries[name])
         outputs = []
         for iteration in (1, 2):
             output = work/f'{name}.local-{iteration}.json'
-            run([str(source/'.release-tools/syft'), str(payload/name), '--output', 'spdx-json='+str(output), '--enrich', 'all'])
-            outputs.append(output.read_bytes())
+            run([str(source/'.release-tools/syft'), str(payload/name), '--output', 'spdx-json='+str(output), '--enrich', 'all'], cwd=source, env=build_env)
+            outputs.append(assets.normalized_spdx(output, name, entries[name]))
         if outputs[0] != outputs[1]:
             sbom_unchecked = True
-        elif outputs[0] != (payload/(name+'.sbom.json')).read_bytes():
+        elif outputs[0] != ci_sbom:
             raise ValueError('deterministic SBOM differs from independent regeneration')
     notes = args.notes.read_text()
     if sbom_unchecked and 'SBOMs are signed but not independently checked' not in notes:
@@ -476,7 +505,7 @@ def publish_signed(args, payload, notes, forge_api, tag_object, commit, cosign):
             forge_api.request(f'/releases/{release_id}', 'DELETE')
         raise
     assets.check_baseline(payload, baseline, args.tag)
-    github_copy(args, payload, baseline)
+    github_copy(args, payload, baseline, notes, tag_object, commit)
     distribution(args, payload, baseline, record, cosign)
     print(f'kept verified local baseline at {args.baseline}')
 
@@ -486,15 +515,17 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tag')
-    parser.add_argument('--forgejo-repo', choices=list(PAIRS), default='kbalinthunor/devsecops-attestation')
+    parser.add_argument('--forgejo-repo', choices=list(PAIRS), default=CANONICAL_REPO)
     parser.add_argument('--baseline', type=Path, required=True, help='new local baseline outside the upload directory')
     parser.add_argument('--check-distribution', action='store_true')
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--ci-output', type=Path, help='fresh privately downloaded CI artifact contents')
-    source.add_argument('--run-id', type=int, help='successful Forgejo release workflow run ID (V8)')
+    source.add_argument('--run-id', help=argparse.SUPPRESS)
     parser.add_argument('--key', type=Path, help='private-key path only; passphrase is always interactive')
     parser.add_argument('--notes', type=Path)
     args = parser.parse_args()
+    if args.run_id is not None:
+        parser.error('--run-id is unsupported on this Forgejo instance; use --ci-output')
     assets.names(args.tag)
     args.github_repo = PAIRS[args.forgejo_repo]
     args.baseline = args.baseline.resolve()
@@ -503,12 +534,13 @@ def main():
         for key in ('tag', 'forgejo_repo', 'github_repo'):
             if record[key] != getattr(args, key):
                 raise ValueError('baseline belongs to another release')
+        check_release_key(args, record['commit'])
         local = Path(record['directory'])
         assets.check_baseline(local, record['assets'], args.tag)
         distribution(args, local, record['assets'], record)
     else:
-        if args.notes is None or (args.ci_output is None and args.run_id is None):
-            parser.error('publication requires --notes and --ci-output or --run-id')
+        if args.notes is None or args.ci_output is None:
+            parser.error('publication requires --notes and --ci-output')
         args.notes = args.notes.resolve(strict=True)
         if args.ci_output:
             args.ci_output = args.ci_output.resolve(strict=True)

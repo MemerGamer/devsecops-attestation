@@ -109,6 +109,10 @@ if [ "${INPUT_VERSION}" = "source" ]; then
 else
 	version="${INPUT_VERSION#v}"
 	release_version_check "${version}" || fail "unsupported or revoked release version"
+	case "${version}" in
+	0.4.0 | 0.4.1 | 0.4.2) ;;
+	*) release_key_check "${action_dir}" || fail 'release public key is unavailable' ;;
+	esac
 	tag="v${version}"
 
 	case "${RUNNER_OS:-}" in
